@@ -53,15 +53,33 @@ import { locumAiAvatar } from './locum-avatar.js';
     return;
   }
 
-  fetch(`${base}/functions/v1/public-booking?action=duty-schedule&date=${encodeURIComponent(today)}`, {
-    headers: { apikey: key }
-  })
-    .then(async (response) => {
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  // Retry transient failures (Supabase edge-function cold start, network blips):
+  // tries up to 3 times with backoff before falling back to the error state.
+  const fetchWithRetry = async (url, attempts = 3) => {
+    let lastErr = new Error('Duty schedule unavailable');
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      try {
+        const res = await fetch(url, { headers: { apikey: key } });
+        if (res.ok) return res;
+        const data = await res.json().catch(() => ({}));
+        lastErr = new Error(data.error || 'Duty schedule unavailable');
+        if (res.status < 500) throw lastErr; // 4xx - no point retrying
+      } catch (err) {
+        lastErr = err;
+      }
+      if (attempt < attempts) await sleep(1200 * attempt);
+    }
+    throw lastErr;
+  };
+
+  (async () => {
+    try {
+      const url = `${base}/functions/v1/public-booking?action=duty-schedule&date=${encodeURIComponent(today)}`;
+      const response = await fetchWithRetry(url);
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || 'Duty schedule unavailable');
-      return data;
-    })
-    .then((data) => {
       const rows = Array.isArray(data.schedule) ? data.schedule : [];
       cards.forEach((card) => {
         const slug = card.dataset.dutyBranch;
@@ -87,6 +105,8 @@ import { locumAiAvatar } from './locum-avatar.js';
           </div>`;
         }).join('');
       });
-    })
-    .catch(() => cards.forEach((card) => renderError(card.querySelector('[data-duty-list]'))));
+    } catch (err) {
+      cards.forEach((card) => renderError(card.querySelector('[data-duty-list]')));
+    }
+  })();
 })();
