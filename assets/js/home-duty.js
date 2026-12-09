@@ -55,43 +55,24 @@ import { locumAiAvatar } from './locum-avatar.js';
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-  // Retry transient failures (Supabase edge-function cold start, network blips):
-  // tries up to 3 times with backoff before falling back to the error state.
-  const fetchWithRetry = async (url, attempts = 3) => {
-    let lastErr = new Error('Duty schedule unavailable');
-    for (let attempt = 1; attempt <= attempts; attempt += 1) {
-      try {
-        const res = await fetch(url, { headers: { apikey: key } });
-        if (res.ok) return res;
-        const data = await res.json().catch(() => ({}));
-        lastErr = new Error(data.error || 'Duty schedule unavailable');
-        if (res.status < 500) throw lastErr; // 4xx - no point retrying
-      } catch (err) {
-        lastErr = err;
-      }
-      if (attempt < attempts) await sleep(1200 * attempt);
-    }
-    throw lastErr;
-  };
+  // Self-healing loader: renders the duty roster the moment the edge function
+  // responds, and otherwise KEEPS retrying in the background with backoff so it
+  // appears on first load WITHOUT a page refresh (rides out Supabase cold starts
+  // and recovers automatically if an early call fails). Only falls through to the
+  // error state after a long deadline or a permanent (4xx) response.
+  const renderRows = (data) => {
+    const rows = Array.isArray(data.schedule) ? data.schedule : [];
+    cards.forEach((card) => {
+      const slug = card.dataset.dutyBranch;
+      const list = card.querySelector('[data-duty-list]');
+      const branchRows = rows.filter((row) => row.branch_slug === slug);
+      if (!branchRows.length) return renderEmpty(list);
 
-  (async () => {
-    try {
-      const url = `${base}/functions/v1/public-booking?action=duty-schedule&date=${encodeURIComponent(today)}`;
-      const response = await fetchWithRetry(url);
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.error || 'Duty schedule unavailable');
-      const rows = Array.isArray(data.schedule) ? data.schedule : [];
-      cards.forEach((card) => {
-        const slug = card.dataset.dutyBranch;
-        const list = card.querySelector('[data-duty-list]');
-        const branchRows = rows.filter((row) => row.branch_slug === slug);
-        if (!branchRows.length) return renderEmpty(list);
-
-        list.innerHTML = branchRows.map((row) => {
-          const displayName = row.display_name || row.doctor_name || 'Doktor bertugas';
-          const credentials = row.display_credentials || (row.is_locum ? 'Locum Medical Doctor' : 'Medical Doctor');
-          const usingAiAvatar = row.is_locum && !row.doctor_slug;
-          return `
+      list.innerHTML = branchRows.map((row) => {
+        const displayName = row.display_name || row.doctor_name || 'Doktor bertugas';
+        const credentials = row.display_credentials || (row.is_locum ? 'Locum Medical Doctor' : 'Medical Doctor');
+        const usingAiAvatar = row.is_locum && !row.doctor_slug;
+        return `
           <div class="p12-duty-row">
             <img src="${doctorImage(row)}" alt="${escapeHtml(usingAiAvatar ? `AI avatar untuk ${displayName}` : displayName)}" loading="lazy" />
             <div class="p12-duty-doctor">
@@ -103,10 +84,29 @@ import { locumAiAvatar } from './locum-avatar.js';
               <span>hingga ${escapeHtml(time(row.ends_at))}</span>
             </div>
           </div>`;
-        }).join('');
-      });
-    } catch (err) {
-      cards.forEach((card) => renderError(card.querySelector('[data-duty-list]')));
+      }).join('');
+    });
+  };
+
+  const url = `${base}/functions/v1/public-booking?action=duty-schedule&date=${encodeURIComponent(today)}`;
+  const maxDelay = 7000;
+  const deadline = Date.now() + 45000; // keep self-healing for up to ~45s before showing the error state
+
+  (async () => {
+    for (let attempt = 0; Date.now() <= deadline; attempt += 1) {
+      try {
+        const res = await fetch(url, { headers: { apikey: key } });
+        if (res.ok) { renderRows(await res.json().catch(() => ({}))); return; }
+        if (res.status < 500) { // permanent error (e.g. 404/401) - no point retrying
+          const data = await res.json().catch(() => ({}));
+          cards.forEach((card) => renderError(card.querySelector('[data-duty-list]')));
+          return;
+        }
+      } catch (err) {
+        // transient (cold start / network) - keep retrying in the background
+      }
+      await sleep(Math.min(800 * 2 ** Math.min(attempt, 3), maxDelay));
     }
+    cards.forEach((card) => renderError(card.querySelector('[data-duty-list]')));
   })();
 })();
